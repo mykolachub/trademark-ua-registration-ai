@@ -1,0 +1,190 @@
+"""
+Сервіс для роботи з LLM моделями
+"""
+from abc import ABC, abstractmethod
+from typing import List, AsyncGenerator, Union
+from app.config import settings
+
+
+class LLMProvider(ABC):
+    """Абстрактний клас для LLM провайдерів"""
+    
+    @abstractmethod
+    async def generate(self, prompt: str, stream: bool = False) -> Union[str, AsyncGenerator[str, None]]:
+        """
+        Генерує відповідь на основі промпту (асинхронно)
+        
+        Args:
+            prompt: Промпт для LLM
+            stream: Чи використовувати streaming
+            
+        Returns:
+            Згенерована відповідь або async generator для streaming
+        """
+        pass
+
+
+class OpenAILLMProvider(LLMProvider):
+    """Провайдер LLM від OpenAI"""
+    
+    def __init__(self, api_key: str, model: str = "gpt-4o", temperature: float = 0.6, max_tokens: int = 1000):
+        """
+        Ініціалізація OpenAI LLM провайдера
+        
+        Args:
+            api_key: API ключ OpenAI
+            model: Назва моделі (gpt-4o, gpt-4-turbo, gpt-3.5-turbo, gpt-5.1)
+            temperature: Температура генерації (0-2)
+            max_tokens: Максимальна кількість токенів у відповіді
+        """
+        try:
+            from openai import AsyncOpenAI
+            self.client = AsyncOpenAI(api_key=api_key)
+            self.model = model
+            self.temperature = temperature
+            self.max_tokens = max_tokens
+        except ImportError:
+            raise ImportError(
+                "Бібліотека openai не встановлена. Встановіть: pip install openai"
+            )
+    
+    async def generate(self, prompt: str, stream: bool = False) -> Union[str, AsyncGenerator[str, None]]:
+        """
+        Генерує відповідь через OpenAI API (асинхронно)
+        """
+        try:
+            # GPT-5+ використовує max_completion_tokens замість max_tokens
+            # Також о1 та о3 моделі використовують новий параметр
+                        if chunk.choices[0].delta.content:
+                            yield chunk.choices[0].delta.content
+                return stream_generator()
+            else:
+                return response.choices[0].message.content
+                
+        except Exception as e:
+            raise ValueError(f"Помилка генерації відповіді через OpenAI: {str(e)}")
+
+
+class LLMService:
+    """Сервіс для роботи з LLM"""
+    
+    def __init__(self, provider: LLMProvider = None, llm_model: str = None):
+        """
+        Ініціалізація сервісу
+        
+        Args:
+            provider: LLM провайдер (якщо None, використовується з конфігу)
+            llm_model: Конкретна LLM модель (перевизначає конфіг)
+        """
+        if provider is None:
+            provider = self._create_provider_from_config(llm_model=llm_model)
+        
+        self.provider = provider
+    
+    def _create_provider_from_config(self, llm_model: str = None) -> LLMProvider:
+        """
+        Створює провайдера на основі конфігурації
+        """
+        model_to_use = llm_model or settings.llm_model
+        
+        if settings.llm_provider == "openai":
+            if not settings.openai_api_key or settings.openai_api_key == "your_openai_api_key_here":
+                raise ValueError(
+                    "OpenAI API ключ не налаштований. "
+                    "Встановіть OPENAI_API_KEY в .env файлі"
+                )
+            
+            return OpenAILLMProvider(
+                api_key=settings.openai_api_key,
+                model=model_to_use,
+                temperature=settings.llm_temperature,
+                max_tokens=settings.llm_max_tokens
+            )
+        
+        else:
+            raise ValueError(
+                f"Невідомий LLM провайдер: {settings.llm_provider}. "
+                f"Наразі підтримується тільки 'openai'"
+            )
+    
+    async def generate(self, prompt: str, stream: bool = False) -> Union[str, AsyncGenerator[str, None]]:
+        """
+        Генерує відповідь на основі промпту (асинхронно)
+        """
+        return await self.provider.generate(prompt, stream=stream)
+    
+    def create_rag_prompt(self, query: str, context_chunks: List[str], sources: List[str] = None, source_details: List[dict] = None) -> str:
+        """
+        Створює промпт для RAG системи
+        
+        Args:
+            query: Запит користувача
+            context_chunks: Релевантні фрагменти з документів
+            source_details: Детальна інформація про джерела (filename, позиція, preview)
+            
+        Returns:
+            Сформований промпт
+        """
+        # Об'єднуємо контекст з детальною інформацією про джерела
+        if source_details:
+            context_parts = []
+            for i, (chunk, detail) in enumerate(zip(context_chunks, source_details), 1):
+                filename = detail.get('filename', 'Unknown')
+                start = detail.get('start_index', 0)
+                end = detail.get('end_index', 0)
+                score = detail.get('score', 0)
+                
+                header = f"[Джерело {i}: {filename}, позиція {start}-{end}, релевантність: {score:.2%}]"
+                context_parts.append(f"{header}\n{chunk}")
+            
+            context = "\n\n---\n\n".join(context_parts)
+        else:
+            # Fallback на старий формат
+            context = "\n\n".join([
+                f"[Фрагмент {i+1}]\n{chunk}"
+                for i, chunk in enumerate(context_chunks)
+            ])
+        
+        # Формуємо промпт
+        prompt = f"""На основі наступного контексту з офіційних документів, дайте відповідь на запитання користувача.
+
+КОНТЕКСТ З ДОКУМЕНТІВ:
+{context}
+
+ЗАПИТАННЯ: {query}
+
+ІНСТРУКЦІЇ:
+1. Відповідайте ТІЛЬКИ на основі наданого контексту
+2. Якщо в контексті немає повної відповіді, чесно скажіть про це
+3. Надайте чітку, детальну та структуровану відповідь
+4. Посилайтеся на конкретні джерела у форматі: (Джерело X: filename, позиція Y-Z)
+5. Якщо інформація з різних джерел, об'єднайте її логічно
+6. Використовуйте українську мову
+
+ВІДПОВІДЬ:"""
+        
+        return prompt
+
+
+# Кеш сервісів для різних моделей
+_llm_services: dict[str, LLMService] = {}
+
+
+def get_llm_service(llm_model: str = None) -> LLMService:
+    """
+    Отримує LLMService для конкретної моделі
+    
+    Args:
+        llm_model: Назва LLM моделі (якщо None, використовується з конфігу)
+    
+    Returns:
+        LLMService для обраної моделі
+    """
+    global _llm_services
+    
+    model_key = llm_model or settings.llm_model
+    
+    if model_key not in _llm_services:
+        _llm_services[model_key] = LLMService(llm_model=llm_model)
+    
+    return _llm_services[model_key]

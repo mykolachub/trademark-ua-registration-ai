@@ -1,0 +1,18 @@
+.message-with-sources {
+  line-height: 1.6;
+}
+
+.message-with-sources a {
+  color: #8b9eff;
+  text-decoration: none;
+  padding: 2px 4px;
+  background: rgba(139, 158, 255, 0.15);
+  border-radius: 3px;
+  transition: all 0.2s ease;
+  font-weight: 500;
+}
+
+.message-with-sources a:hover {
+  background: rgba(139, 158, 255, 0.25);
+  text-decoration: underline;
+}
